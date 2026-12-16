@@ -20,7 +20,7 @@ phoenix-theme = { path = "../phoenix-theme" }
 phoenix-ui-kit = { path = "../phoenix-ui-kit" }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
-wry = { version = "=0.57.2", default-features = false, features = ["os-webview"], optional = true }
+wry = { version = "=0.58.2", default-features = false, features = ["os-webview"], optional = true }
 
 [features]
 webview = ["dep:wry"]
