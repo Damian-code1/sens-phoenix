@@ -72,30 +72,6 @@ jobs:
           fi
           echo "Resolved release: tag=$TAG version=$VERSION prerelease=$PRERELEASE"
 
-  linux:
-    name: Linux x86_64
-    needs: [prepare]
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
-            libxcb1-dev libfontconfig-dev libssl-dev libasound2-dev libopus-dev \
-            cmake pkg-config libfuse2 file patchelf libwayland-egl1 libwayland-cursor0
-      - uses: Swatinem/rust-cache@v2.9.3
-      - name: Build release binary
-        run: cargo build --release --locked -p phoenix-app --bin "${BIN}"
-      - name: Package tar.gz, .deb and AppImage
-        run: packaging/linux/package.sh "${{ needs.prepare.outputs.version }}" "target/release/${BIN}" dist
-      - uses: actions/upload-artifact@v7.0.2
-        with:
-          name: dist-linux
-          path: dist/*
-
   windows:
     name: Windows x86_64
     needs: [prepare]
@@ -120,52 +96,9 @@ jobs:
           name: dist-windows
           path: dist/*
 
-  macos:
-    name: macOS universal (aarch64 + x86_64)
-    needs: [prepare]
-    runs-on: macos-latest
-    env:
-      OPUS_NO_PKG_CONFIG: "1"
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - name: Install build tools for static Opus
-        run: brew install autoconf automake libtool
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          key: macos-universal
-      - name: Build aarch64-apple-darwin
-        run: cargo build --release --locked -p phoenix-app --bin "${BIN}" --target aarch64-apple-darwin
-      - name: Build x86_64-apple-darwin
-        env:
-          CFLAGS: "-arch x86_64"
-          CXXFLAGS: "-arch x86_64"
-          LDFLAGS: "-arch x86_64"
-        run: cargo build --release --locked -p phoenix-app --bin "${BIN}" --target x86_64-apple-darwin
-      - name: Combine universal binary with lipo
-        run: |
-          mkdir -p target/universal-apple-darwin/release
-          lipo -create \
-            "target/aarch64-apple-darwin/release/${BIN}" \
-            "target/x86_64-apple-darwin/release/${BIN}" \
-            -output "target/universal-apple-darwin/release/${BIN}"
-          lipo -info "target/universal-apple-darwin/release/${BIN}"
-      - name: Package Discord Phoenix.app, .app.zip and .dmg
-        run: |
-          packaging/macos/bundle.sh "${{ needs.prepare.outputs.version }}" \
-            "target/universal-apple-darwin/release/${BIN}" \
-            dist "macos-universal"
-      - uses: actions/upload-artifact@v7.0.2
-        with:
-          name: dist-macos
-          path: dist/*
-
   publish:
     name: Publish GitHub Release
-    needs: [prepare, linux, windows, macos]
-    if: ${{ !cancelled() && needs.windows.result == 'success' }}
+    needs: [prepare, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -193,7 +126,5 @@ jobs:
             Unofficial third-party client, not affiliated with or endorsed by Discord Inc.
 
             - **Windows**: descarga y abre `Sens-Phoenix-Client-Setup.exe`. Si ya lo tienes instalado, el propio cliente te avisa y se actualiza. / Download and open `Sens-Phoenix-Client-Setup.exe`; installed clients update themselves.
-            - **Linux (x86_64)**: `.AppImage`, `.deb` or `.tar.gz`, when available.
-            - **macOS (Universal)**: `.dmg` or `.app.zip`, when available. Builds are unsigned: right-click → Open.
 
             Verify downloads with `sha256sum -c SHA256SUMS.txt`.

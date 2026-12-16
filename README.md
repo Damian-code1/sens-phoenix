@@ -216,9 +216,8 @@ Reproduce with `scripts/bench/run.sh`.
 
 ## Installing
 
-Prebuilt beta builds for Linux (AppImage, `.deb`, tarball), Windows and macOS are attached to
-[releases](https://github.com/Damian-code1/sens-phoenix/releases). macOS builds are not notarized:
-right-click the app and choose **Open** the first time.
+Download `Sens-Phoenix-Client-Setup.exe` from the [latest release](https://github.com/Damian-code1/sens-phoenix/releases/latest).
+Releases are for Windows only; on other systems, build from source.
 
 ## Building from source
 
