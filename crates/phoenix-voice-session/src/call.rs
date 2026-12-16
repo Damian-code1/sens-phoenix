@@ -138,6 +138,7 @@ struct State {
     running: Option<Running>,
     generation: u64,
     retries: u32,
+    recovering: bool,
     joining: bool,
     input: Option<String>,
     output: Option<String>,
@@ -642,6 +643,7 @@ impl VoiceManager {
     pub fn join(&self, emit: &Emit, gw: &GatewayHandle, cache: &Cache, channel: Option<u64>) -> Result<(), String> {
         let mut st = self.state.lock();
         st.retries = 0;
+        st.recovering = false;
         st.emit = Some(emit.clone());
         st.gw = Some(gw.clone());
         if channel.is_some() && st.target.map(|t| t.channel) == channel && st.running.is_some() {
@@ -649,6 +651,7 @@ impl VoiceManager {
             return Ok(());
         }
         st.region = channel.and_then(|c| cache.channel(Snowflake(c))).and_then(|c| c.rtc_region.clone());
+        let idle = st.running.is_none();
         stop(&mut st);
         let Some(ch) = channel else {
             if let Some(t) = begin_join(&mut st, None) {
@@ -659,9 +662,30 @@ impl VoiceManager {
         };
         let guild = cache.channel(Snowflake(ch)).and_then(|c| c.guild_id).map(|g| g.0);
         begin_join(&mut st, Some(Target { guild, channel: ch }));
+        if idle && still_listed(&cache.voice_states(guild.map(Snowflake)), &phoenix_backend::session::session_id(), ch) {
+            tracing::info!("voice: discord still lists this session in the channel, leaving before joining again");
+            gw.update_voice_state(guild.map(Snowflake), None, st.muted, st.deafened).map_err(|e| e.to_string())?;
+        }
         gw.update_voice_state(guild.map(Snowflake), Some(Snowflake(ch)), st.muted, st.deafened).map_err(|e| e.to_string())?;
         ui(emit, VoiceUiEvent::Status(VoiceStatus::AwaitingEndpoint));
+        watch_join(st.generation, emit.clone(), 0);
         Ok(())
+    }
+
+    pub fn on_session(&self, emit: &Emit, gw: &GatewayHandle, resumed: bool) {
+        let mut st = self.state.lock();
+        st.emit = Some(emit.clone());
+        st.gw = Some(gw.clone());
+        match session_step(&st, resumed) {
+            SessionStep::Keep => {}
+            SessionStep::Clear => {
+                let _ = gw.update_voice_state(None, None, st.muted, st.deafened);
+            }
+            SessionStep::Rejoin => {
+                tracing::info!("voice: new gateway session during a call, joining again");
+                rejoin(&mut st, emit, false, 0);
+            }
+        }
     }
 
     pub fn on_gateway(&self, emit: &Emit, me: u64, ev: &GatewayEvent) {
@@ -802,6 +826,7 @@ impl VoiceManager {
                         {
                             let mut st = manager().state.lock();
                             st.retries = 0;
+                            st.recovering = false;
                             if let Some(k) = st.pending_watch.take() {
                                 start_watch(&mut st, k);
                             }
@@ -840,26 +865,32 @@ impl VoiceManager {
                         continue;
                     }
                     VoiceEvent::VideoQuality { .. } => continue,
-                    VoiceEvent::Disconnected { reason, retry } => {
+                    VoiceEvent::Disconnected { reason, retry, stale } => {
                         let again = {
                             let mut st = manager().state.lock();
                             if st.generation != generation {
                                 return;
                             }
                             stop(&mut st);
-                            on_dropped(&mut st, retry)
+                            on_dropped(&mut st, retry, stale)
                         };
-                        if let Some((delay, next)) = again {
+                        if let Some(Recovery { delay, generation: next, rejoin: fresh, attempt }) = again {
+                            tracing::warn!(%reason, attempt, fresh, delay_ms = delay.as_millis() as u64, "voice: connection lost, reconnecting");
                             if std::env::var_os("PHOENIX_VOICE_TRACE").is_some() {
                                 eprintln!("voice-trace: reconnecting in {}ms after: {reason}", delay.as_millis());
                             }
-                            ui(&emit, VoiceUiEvent::Status(VoiceStatus::Reconnecting));
+                            ui(&emit, VoiceUiEvent::Status(retry_status(&reason, attempt)));
                             let emit = emit.clone();
                             tokio::spawn(async move {
                                 tokio::time::sleep(delay).await;
                                 let m = manager();
                                 let mut st = m.state.lock();
-                                if st.generation == next {
+                                if st.generation != next {
+                                    return;
+                                }
+                                if fresh {
+                                    rejoin(&mut st, &emit, true, 0);
+                                } else {
                                     m.try_start(&mut st, &emit, me);
                                 }
                             });
@@ -1522,10 +1553,85 @@ async fn watch_events(generation: u64, key: String, owner: u64, mut events: mpsc
     }
 }
 
-const MAX_RETRIES: u32 = 3;
+const MAX_RETRIES: u32 = 8;
+const SAME_SERVER_RETRIES: u32 = 2;
+const MAX_RETRY_DELAY_MS: u64 = 15_000;
+const JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const JOIN_ATTEMPTS: u32 = 2;
 
 fn retry_delay(retryable: bool, retries: u32) -> Option<std::time::Duration> {
-    (retryable && retries < MAX_RETRIES).then(|| std::time::Duration::from_millis(1000 << retries))
+    (retryable && retries < MAX_RETRIES).then(|| std::time::Duration::from_millis((1000 << retries).min(MAX_RETRY_DELAY_MS)))
+}
+
+fn retry_status(reason: &str, attempt: u32) -> VoiceStatus {
+    match VoiceStatus::from_disconnect(reason) {
+        VoiceStatus::NoRoute if attempt > SAME_SERVER_RETRIES => VoiceStatus::NoRoute,
+        _ => VoiceStatus::Reconnecting,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Recovery {
+    delay: std::time::Duration,
+    generation: u64,
+    rejoin: bool,
+    attempt: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionStep {
+    Keep,
+    Clear,
+    Rejoin,
+}
+
+fn session_step(st: &State, resumed: bool) -> SessionStep {
+    match st.target {
+        None => SessionStep::Clear,
+        Some(_) if resumed => SessionStep::Keep,
+        Some(_) => SessionStep::Rejoin,
+    }
+}
+
+fn still_listed(states: &[Arc<phoenix_api::models::VoiceState>], session: &str, channel: u64) -> bool {
+    !session.is_empty() && states.iter().any(|v| v.session_id == session && v.channel_id == Some(Snowflake(channel)))
+}
+
+fn join_stuck(st: &State, generation: u64) -> bool {
+    st.generation == generation && st.target.is_some() && st.running.is_none()
+}
+
+fn rejoin(st: &mut State, emit: &Emit, leave: bool, attempt: u32) {
+    let (Some(t), Some(gw)) = (st.target, st.gw.clone()) else { return };
+    stop(st);
+    begin_join(st, Some(t));
+    st.recovering = true;
+    let guild = t.guild.map(Snowflake);
+    let left = if leave { gw.update_voice_state(guild, None, st.muted, st.deafened) } else { Ok(()) };
+    if let Err(e) = left.and_then(|()| gw.update_voice_state(guild, Some(Snowflake(t.channel)), st.muted, st.deafened)) {
+        ui(emit, VoiceUiEvent::Error(e.to_string()));
+        ui(emit, VoiceUiEvent::Status(VoiceStatus::Failed));
+        return;
+    }
+    ui(emit, VoiceUiEvent::Status(VoiceStatus::Reconnecting));
+    watch_join(st.generation, emit.clone(), attempt);
+}
+
+fn watch_join(generation: u64, emit: Emit, attempt: u32) {
+    tokio::spawn(async move {
+        tokio::time::sleep(JOIN_TIMEOUT).await;
+        let mut st = manager().state.lock();
+        if !join_stuck(&st, generation) {
+            return;
+        }
+        if attempt >= JOIN_ATTEMPTS {
+            ui(&emit, VoiceUiEvent::Error("no voice server was assigned".into()));
+            ui(&emit, VoiceUiEvent::Status(VoiceStatus::Failed));
+            return;
+        }
+        tracing::warn!(attempt, "voice: no server assigned in time, joining again");
+        rejoin(&mut st, &emit, true, attempt + 1);
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1599,7 +1705,9 @@ fn on_server_update(st: &mut State, guild: Option<u64>, channel: Option<u64>, en
             if st.server == new && running {
                 return Step::Nothing;
             }
-            st.retries = 0;
+            if !st.recovering {
+                st.retries = 0;
+            }
             st.server = new;
             Step::Restart
         }
@@ -1610,13 +1718,12 @@ fn on_server_update(st: &mut State, guild: Option<u64>, channel: Option<u64>, en
     }
 }
 
-fn on_dropped(st: &mut State, retry: bool) -> Option<(std::time::Duration, u64)> {
-    let delay = retry_delay(retry, st.retries);
-    if delay.is_some() {
-        st.retries += 1;
-        st.generation += 1;
-    }
-    delay.map(|d| (d, st.generation))
+fn on_dropped(st: &mut State, retry: bool, stale: bool) -> Option<Recovery> {
+    let delay = retry_delay(retry || stale, st.retries)?;
+    let rejoin = stale || st.retries >= SAME_SERVER_RETRIES;
+    st.retries += 1;
+    st.generation += 1;
+    Some(Recovery { delay, generation: st.generation, rejoin, attempt: st.retries })
 }
 
 fn own_voice_state(target: Target, joining: bool, ours: bool, guild: Option<u64>, channel: Option<u64>) -> OwnVoice {
@@ -1648,6 +1755,10 @@ impl phoenix_backend::hooks::VoiceHooks for Hooks {
 
     fn join(&self, emit: &Emit, gw: &GatewayHandle, cache: &Cache, channel: Option<u64>) -> Result<(), String> {
         manager().join(emit, gw, cache, channel)
+    }
+
+    fn on_session(&self, emit: &Emit, gw: &GatewayHandle, resumed: bool) {
+        manager().on_session(emit, gw, resumed);
     }
 
     fn apply_control(&self, gw: Option<&GatewayHandle>, control: VoiceControl) {
@@ -1884,10 +1995,77 @@ mod voice_state_tests {
     }
 
     #[test]
-    fn a_dropped_connection_is_retried_three_times() {
-        let d: Vec<_> = (0..4).map(|n| retry_delay(true, n).map(|d| d.as_millis())).collect();
-        assert_eq!(d, [Some(1000), Some(2000), Some(4000), None]);
+    fn a_dropped_connection_is_retried_with_a_capped_delay() {
+        let d: Vec<_> = (0..9).map(|n| retry_delay(true, n).map(|d| d.as_millis())).collect();
+        assert_eq!(d, [Some(1000), Some(2000), Some(4000), Some(8000), Some(15_000), Some(15_000), Some(15_000), Some(15_000), None]);
         assert_eq!(retry_delay(false, 0), None);
+    }
+
+    #[test]
+    fn a_server_that_keeps_failing_is_replaced_by_a_fresh_join() {
+        let mut st = State { target: Some(A), ..Default::default() };
+        let rejoins: Vec<_> = (0..9).map(|_| on_dropped(&mut st, true, false).map(|r| r.rejoin)).collect();
+        assert_eq!(rejoins[..3], [Some(false), Some(false), Some(true)]);
+        assert_eq!(rejoins[7..], [Some(true), None]);
+    }
+
+    #[test]
+    fn an_expired_voice_session_asks_for_a_new_one_at_once() {
+        let mut st = State { target: Some(A), ..Default::default() };
+        let r = on_dropped(&mut st, false, true).expect("a stale session is recoverable");
+        assert!(r.rejoin && r.attempt == 1 && r.generation == st.generation);
+        assert_eq!(on_dropped(&mut State::default(), false, false), None);
+    }
+
+    #[test]
+    fn new_servers_do_not_refill_the_retry_budget_while_recovering() {
+        let mut st = State { target: Some(A), retries: 5, recovering: true, ..Default::default() };
+        assert_eq!(on_server_update(&mut st, Some(10), None, Some("ep"), "t", false), Step::Restart);
+        assert_eq!(st.retries, 5);
+        st.recovering = false;
+        on_server_update(&mut st, Some(10), None, Some("ep2"), "t2", false);
+        assert_eq!(st.retries, 0);
+    }
+
+    #[test]
+    fn a_new_gateway_session_clears_ghosts_and_restores_calls() {
+        let idle = State::default();
+        assert_eq!(session_step(&idle, false), SessionStep::Clear);
+        assert_eq!(session_step(&idle, true), SessionStep::Clear);
+        let call = State { target: Some(A), ..Default::default() };
+        assert_eq!(session_step(&call, false), SessionStep::Rejoin);
+        assert_eq!(session_step(&call, true), SessionStep::Keep);
+    }
+
+    #[test]
+    fn only_our_own_session_in_the_same_channel_is_a_ghost() {
+        let state = |session: &str, channel: u64| {
+            let v = serde_json::json!({ "user_id": "1", "session_id": session, "channel_id": channel.to_string() });
+            Arc::new(serde_json::from_value::<phoenix_api::models::VoiceState>(v).unwrap())
+        };
+        let states = [state("phone", 100), state("me", 101)];
+        assert!(still_listed(&states, "me", 101));
+        assert!(!still_listed(&states, "me", 100));
+        assert!(!still_listed(&states, "", 101));
+    }
+
+    #[test]
+    fn a_join_is_stuck_until_a_connection_starts_or_the_call_changes() {
+        let mut st = State::default();
+        begin_join(&mut st, Some(A));
+        let g = st.generation;
+        assert!(join_stuck(&st, g));
+        begin_join(&mut st, Some(B));
+        assert!(!join_stuck(&st, g));
+        begin_join(&mut st, None);
+        assert!(!join_stuck(&st, st.generation));
+    }
+
+    #[test]
+    fn an_unreachable_server_is_named_after_the_quick_retries() {
+        assert_eq!(retry_status("timed out: ip discovery", 1), VoiceStatus::Reconnecting);
+        assert_eq!(retry_status("timed out: ip discovery", 3), VoiceStatus::NoRoute);
+        assert_eq!(retry_status("websocket: reset", 7), VoiceStatus::Reconnecting);
     }
 
     #[test]
@@ -1946,7 +2124,7 @@ mod voice_state_tests {
 
         fn drop_conn(&mut self, retry: bool) {
             self.live = None;
-            self.pending = on_dropped(&mut self.st, retry).map(|(_, g)| g);
+            self.pending = on_dropped(&mut self.st, retry, false).map(|r| r.generation);
         }
 
         fn retry_fires(&mut self) {

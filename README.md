@@ -1,4 +1,26 @@
 <p align="center">
+  <img src="packaging/icons/discord-phoenix.png" width="128" height="128" alt="Sen's Phoenix Client icon">
+</p>
+
+<h1 align="center">Sen's Phoenix Client</h1>
+
+<p align="center">
+  <b><a href="https://github.com/Damian-code1/sens-phoenix/releases/latest/download/Sens-Phoenix-Client-Setup.exe">Descargar para Windows / Download for Windows</a></b>
+</p>
+
+Una versión de [Discord Phoenix](https://github.com/RoxasYTB/project-phoenix), de RoxasYTB y colaboradores, con icono en la bandeja de Windows, llamadas y conexión más robustas, instalador propio y avisos de versiones nuevas.
+
+A build of [Discord Phoenix](https://github.com/RoxasYTB/project-phoenix) by RoxasYTB and contributors, with a Windows tray icon, sturdier calls and connection, its own installer and notices of new versions.
+
+> [!NOTE]
+> El instalador no está firmado, así que Windows puede mostrar «Windows protegió su PC». Cada versión incluye `SHA256SUMS.txt` para comprobar la descarga.
+> The installer is not signed, so Windows may show "Windows protected your PC". Every release includes `SHA256SUMS.txt` to check the download.
+
+**Publicar una versión / Publishing a version:** `powershell -ExecutionPolicy Bypass -File scripts/windows/release.ps1 1.0.1`. GitHub Actions construye el instalador y, al terminar, los clientes abiertos reciben el aviso en un máximo de 30 minutos.
+
+---
+
+<p align="center">
   <img src="packaging/icons/discord-phoenix.png" width="128" height="128" alt="Discord Phoenix icon">
 </p>
 
@@ -195,7 +217,7 @@ Reproduce with `scripts/bench/run.sh`.
 ## Installing
 
 Prebuilt beta builds for Linux (AppImage, `.deb`, tarball), Windows and macOS are attached to
-[releases](https://github.com/RoxasYTB/project-phoenix/releases). macOS builds are not notarized:
+[releases](https://github.com/Damian-code1/sens-phoenix/releases). macOS builds are not notarized:
 right-click the app and choose **Open** the first time.
 
 ## Building from source

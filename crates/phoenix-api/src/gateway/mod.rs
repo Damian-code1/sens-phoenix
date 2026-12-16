@@ -101,6 +101,7 @@ pub const EXPEDITED_HEARTBEAT: Duration = Duration::from_secs(5);
 pub const OFFLINE_HEARTBEAT: Duration = Duration::from_secs(15);
 pub const HEARTBEAT_GRACE: Duration = Duration::from_secs(5);
 pub const RESET_AFTER_FAILS: u32 = 4;
+pub const CLOSE_LINGER: Duration = Duration::from_millis(600);
 const WAKE_CHECK: Duration = Duration::from_secs(5);
 const WAKE_DRIFT: Duration = Duration::from_secs(10);
 
@@ -449,6 +450,11 @@ impl GatewayHandle {
         let _ = self.tx.send(GatewayCommand::Shutdown);
     }
 
+    pub async fn shutdown_and_wait(&self, limit: Duration) -> bool {
+        self.shutdown();
+        timeout(limit, self.tx.closed()).await.is_ok()
+    }
+
     pub fn suspend(&self) {
         let _ = self.tx.send(GatewayCommand::Suspend);
     }
@@ -750,6 +756,11 @@ impl Runner {
         let _ = timeout(Duration::from_secs(2), ws.close(Some(frame))).await;
     }
 
+    async fn close_and_drain(ws: &mut Ws, code: u16, reason: &str) {
+        Self::close(ws, code, reason).await;
+        let _ = timeout(CLOSE_LINGER, async { while let Some(Ok(_)) = ws.next().await {} }).await;
+    }
+
     fn resume_or_identify(&mut self) -> Value {
         let now = SystemTime::now();
         let resume = should_resume(self.session.resumable(), self.last_ack, now);
@@ -880,7 +891,7 @@ impl Runner {
                 }
                 cmd = self.cmd_rx.recv() => match cmd {
                     None | Some(GatewayCommand::Shutdown) => {
-                        Self::close(&mut ws, 1000, "shutdown").await;
+                        Self::close_and_drain(&mut ws, 1000, "shutdown").await;
                         self.session.clear();
                         return Outcome::Shutdown;
                     }

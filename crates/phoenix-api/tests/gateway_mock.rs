@@ -382,3 +382,26 @@ async fn network_changes_send_an_expedited_heartbeat() {
     h.network_changed(true).unwrap();
     assert_eq!(c.recv_any().await.unwrap()["op"], 40);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_a_call_reaches_the_server_before_the_shutdown_returns() {
+    let (l, addr) = bind().await;
+    let (handle, mut rx) = Gateway::spawn(fast_config(&addr));
+    let mut c = ready_conn(&l, "s1", &addr).await;
+    wait_for(&mut rx, |e| matches!(e, GatewayEvent::Ready(_))).await;
+    let server = tokio::spawn(async move {
+        let leave = loop {
+            let v = c.recv_non_heartbeat(true).await;
+            if v["op"] == 4 {
+                break v;
+            }
+        };
+        (leave, c.recv_close().await)
+    });
+    handle.update_voice_state(Some(Snowflake(10)), None, false, false).unwrap();
+    assert!(handle.shutdown_and_wait(Duration::from_secs(5)).await, "the gateway task did not end");
+    let (leave, code) = timeout(Duration::from_secs(1), server).await.expect("the leave was still in flight").unwrap();
+    assert_eq!(leave["d"]["guild_id"], "10");
+    assert!(leave["d"]["channel_id"].is_null());
+    assert_eq!(code, Some(1000));
+}

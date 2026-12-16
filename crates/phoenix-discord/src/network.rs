@@ -10,7 +10,44 @@ pub(super) fn online(state: u32) -> Option<bool> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn watch(_: &Arc<super::Inner>) {}
+const ROUTE_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(not(target_os = "linux"))]
+const ROUTE_PROBE: (std::net::Ipv4Addr, u16) = (std::net::Ipv4Addr::new(162, 159, 128, 233), 443);
+
+#[cfg(not(target_os = "linux"))]
+async fn source_ip() -> Option<std::net::IpAddr> {
+    let s = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
+    s.connect(ROUTE_PROBE).await.ok()?;
+    s.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_unspecified())
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(super) fn route_event<T: PartialEq>(last: &mut Option<T>, now: Option<T>) -> Option<bool> {
+    if *last == now {
+        return None;
+    }
+    *last = now;
+    Some(last.is_some())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn watch(inner: &Arc<super::Inner>) {
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| {
+        let inner = inner.clone();
+        tokio::spawn(async move {
+            let mut last = source_ip().await;
+            loop {
+                tokio::time::sleep(ROUTE_POLL).await;
+                let Some(up) = route_event(&mut last, source_ip().await) else { continue };
+                tracing::info!(up, "network route changed");
+                if let Some(s) = inner.session.lock().clone() {
+                    let _ = s.gateway.network_changed(up);
+                }
+            }
+        });
+    });
+}
 
 #[cfg(target_os = "linux")]
 pub(super) fn watch(inner: &Arc<super::Inner>) {
@@ -48,7 +85,17 @@ async fn run(on: &dyn Fn(bool)) -> zbus::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::online;
+    use super::{online, route_event};
+
+    #[test]
+    fn only_a_different_route_is_reported() {
+        let mut last = Some("wifi");
+        assert_eq!(route_event(&mut last, Some("wifi")), None);
+        assert_eq!(route_event(&mut last, Some("ethernet")), Some(true));
+        assert_eq!(route_event(&mut last, None), Some(false));
+        assert_eq!(route_event(&mut last, None), None);
+        assert_eq!(route_event(&mut last, Some("wifi")), Some(true));
+    }
 
     #[test]
     fn network_manager_states_map_to_online_and_offline() {

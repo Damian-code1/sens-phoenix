@@ -267,7 +267,7 @@ async fn connect_once(
 ) -> Result<Exit> {
     let hello_by = tokio::time::Instant::now() + hello_timeout;
     let no_hello = || Exit::Closed(None, format!("did not receive OP_HELLO within {} ms", hello_timeout.as_millis()));
-    let Ok(open) = tokio::time::timeout_at(hello_by, tokio_tungstenite::connect_async(url)).await else {
+    let Ok(open) = tokio::time::timeout_at(hello_by, tokio_tungstenite::connect_async_with_config(url, None, true)).await else {
         return Ok(no_hello());
     };
     let (mut ws, _) = open?;

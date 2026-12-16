@@ -46,6 +46,10 @@ fn journal_path() -> Option<PathBuf> {
     Some(dir()?.join("journal.log"))
 }
 
+fn closed_path() -> Option<PathBuf> {
+    Some(dir()?.join("closed"))
+}
+
 fn owner_path() -> Option<PathBuf> {
     Some(dir()?.join("owner.lock"))
 }
@@ -112,6 +116,9 @@ impl Files {
             "READY" => {
                 self.journal = open_private(&self.jp, false).ok().map(|f| BufWriter::with_capacity(JOURNAL_BUFFER, f));
                 self.size = 0;
+                if let Some(p) = closed_path() {
+                    let _ = fs::remove_file(p);
+                }
                 if let Some(p) = file("READY") {
                     write_atomic(&p, r.raw.as_str().as_bytes());
                 }
@@ -225,6 +232,15 @@ pub fn flush() {
     let _ = done.recv_timeout(Duration::from_millis(500));
 }
 
+pub fn retire() {
+    flush();
+    if exists()
+        && let Some(p) = closed_path()
+    {
+        let _ = open_private(&p, false);
+    }
+}
+
 pub fn exists() -> bool {
     file("READY").is_some_and(|p| p.is_file())
 }
@@ -268,6 +284,9 @@ fn read_all() -> Option<Stored> {
 }
 
 fn journal_fresh() -> bool {
+    if closed_path().is_some_and(|p| p.exists()) {
+        return false;
+    }
     journal_path()
         .and_then(|p| fs::metadata(p).ok())
         .and_then(|m| m.modified().ok())

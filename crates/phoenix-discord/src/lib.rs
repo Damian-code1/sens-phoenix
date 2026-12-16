@@ -272,6 +272,8 @@ async fn store_op<T: Send + 'static>(
     tokio::task::spawn_blocking(move || f(&*s)).await.map_err(|e| e.to_string())?
 }
 
+const DISCONNECT_LIMIT: Duration = Duration::from_millis(2000);
+
 static ROUTE: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
 
 fn current_route() -> String {
@@ -524,6 +526,14 @@ fn ui_only(ev: &GatewayEvent) -> bool {
     matches!(ev, GatewayEvent::PresenceUpdate(_) | GatewayEvent::GuildMemberListUpdate(_) | GatewayEvent::TypingStart(_) | GatewayEvent::HeartbeatAck { .. })
 }
 
+fn voice_session(inner: &Arc<Inner>, s: &Session, resumed: bool) {
+    let i = inner.clone();
+    let emit: phoenix_backend::hooks::Emit = Arc::new(move |e| i.emit(e));
+    if let Some(v) = phoenix_backend::hooks::voice() {
+        v.on_session(&emit, &s.gateway, resumed);
+    }
+}
+
 async fn pump(inner: Arc<Inner>, s: Arc<Session>, mut rx: UnboundedReceiver<GatewayEvent>) {
     let mut derived = std::collections::VecDeque::new();
     loop {
@@ -576,7 +586,10 @@ async fn pump(inner: Arc<Inner>, s: Arc<Session>, mut rx: UnboundedReceiver<Gate
         pins::on_gateway(&ev);
         forum_unreads::on_gateway(&ev);
         match &ev {
-            GatewayEvent::Resumed => self_presence::resend(&s),
+            GatewayEvent::Resumed => {
+                self_presence::resend(&s);
+                voice_session(&inner, &s, true);
+            }
             GatewayEvent::Unknown { name, data } if name == "USER_SETTINGS_PROTO_UPDATE" => self_presence::on_settings_update(&s, data),
             _ => {}
         }
@@ -611,6 +624,7 @@ async fn pump(inner: Arc<Inner>, s: Arc<Session>, mut rx: UnboundedReceiver<Gate
                 ids.drain(..ids.len().saturating_sub(100));
                 ensure_authors(&inner, &s, api::Snowflake(g), ids);
             }
+            voice_session(&inner, &s, false);
             if let Some(t0) = t0 {
                 phoenix_base::perf::span("gateway_pump_ready", t0);
             }
@@ -870,6 +884,21 @@ impl Backend for DiscordBackend {
             s.gateway.shutdown();
         }
         snapshot::flush();
+    }
+
+    fn disconnect(&self) -> BoxFuture<()> {
+        self.spawn(|inner| async move {
+            let Some(s) = inner.session.lock().clone() else { return Ok(()) };
+            if let Some(v) = phoenix_backend::hooks::voice() {
+                let i = inner.clone();
+                let emit: phoenix_backend::hooks::Emit = Arc::new(move |e| i.emit(e));
+                v.join(&emit, &s.gateway, &s.cache, None).map_err(err)?;
+            }
+            if s.gateway.shutdown_and_wait(DISCONNECT_LIMIT).await {
+                let _ = tokio::task::spawn_blocking(snapshot::retire).await;
+            }
+            Ok(())
+        })
     }
 
     fn load_settings(&self) -> BoxFuture<phoenix_backend::types::synced::SyncedSettings> {

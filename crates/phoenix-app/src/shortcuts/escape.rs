@@ -159,6 +159,10 @@ impl QuitHost for PhoenixApp {
     fn shutdown_backend(&self) {
         self.backend.shutdown();
     }
+
+    fn disconnect(&self) -> phoenix_backend::backend::BoxFuture<()> {
+        self.backend.disconnect()
+    }
 }
 
 impl PhoenixApp {
@@ -172,6 +176,19 @@ impl PhoenixApp {
 
     pub fn restart_for_update(&mut self, exe: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         phoenix_desktop::escape::restart_for_update(self, exe, window, cx);
+    }
+
+    pub fn close_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        QuitHost::persist_chat_position(self);
+        let to_tray = self.prefs.local.minimize_to_tray && crate::tray::running();
+        if !to_tray && cfg!(target_os = "macos") {
+            return true;
+        }
+        crate::tray::hide(window);
+        if !to_tray {
+            self.quit(cx);
+        }
+        false
     }
 
     pub fn quit(&mut self, cx: &mut Context<Self>) {

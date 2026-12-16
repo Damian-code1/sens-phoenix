@@ -26,6 +26,7 @@ pub enum Target {
     Event(u64, u64),
     Pending(u64),
     Dm(u64),
+    Update,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -561,9 +562,18 @@ pub fn sync_focus(focused: bool, selected: Option<u64>) {
 }
 
 pub fn show(t: Toast) {
-    if !LIVE.load(Ordering::Relaxed) {
-        return;
+    if LIVE.load(Ordering::Relaxed) {
+        send(t);
     }
+}
+
+pub fn show_update(title: String, body: String) {
+    if !phoenix_base::paths::is_sandboxed() {
+        send(Toast { tag: u64::MAX, title, body, icon: None, round: false, target: Target::Update });
+    }
+}
+
+fn send(t: Toast) {
     #[cfg(target_os = "linux")]
     let _ = dbus::send(dbus::Cmd::Show(t));
     #[cfg(windows)]
@@ -602,11 +612,23 @@ pub fn spawn<H: crate::host::DesktopHost>(cx: &mut gpui::App) {
     .detach();
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub fn spawn<H: crate::host::DesktopHost>(cx: &mut gpui::App) {
+    use futures::StreamExt;
+    phoenix_backend::hooks::install(Box::new(Hooks));
+    windows::register();
+    let mut rx = windows::clicks();
+    cx.spawn(async move |cx| {
+        while let Some(target) = rx.next().await {
+            cx.update(|cx| open::<H>(target, cx));
+        }
+    })
+    .detach();
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn spawn<H: crate::host::DesktopHost>(_: &mut gpui::App) {
     phoenix_backend::hooks::install(Box::new(Hooks));
-    #[cfg(windows)]
-    windows::register();
 }
 
 #[cfg(target_os = "linux")]
@@ -614,9 +636,14 @@ fn on_click<H: crate::host::DesktopHost>(c: dbus::Click, cx: &mut gpui::App) {
     if let Some(t) = c.token {
         crate::activation::provide(t);
     }
+    open::<H>(c.target, cx);
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn open<H: crate::host::DesktopHost>(target: Target, cx: &mut gpui::App) {
     crate::tray::activate(cx);
     let Some(app) = cx.try_global::<crate::tray::Target<H>>().and_then(|t| t.0.upgrade()) else { return };
-    app.update(cx, |a, cx| a.open_notification(c.target, cx));
+    app.update(cx, |a, cx| a.open_notification(target, cx));
 }
 
 pub fn collapse_sync_body(changed: impl IntoIterator<Item = (u64, u64, bool)>) -> Option<Value> {

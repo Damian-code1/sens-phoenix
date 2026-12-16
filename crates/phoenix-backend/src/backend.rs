@@ -446,6 +446,9 @@ pub trait Backend: Send + Sync + 'static {
         Box::pin(async { Err(BackendError(String::new())) })
     }
     fn shutdown(&self) {}
+    fn disconnect(&self) -> BoxFuture<()> {
+        Box::pin(async { Ok(()) })
+    }
     fn notify_prefs(&self) -> Option<std::sync::Arc<crate::types::notify_prefs::NotifyPrefs>> {
         None
     }

@@ -1,4 +1,3 @@
-use phoenix_chat_ui::history::HistoryHost as _;
 use gpui::{Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, prelude::*};
 
 pub use phoenix_shell_ui::title_bar::*;
@@ -167,11 +166,8 @@ pub fn login_bar(window: &gpui::Window, cx: &mut Context<PhoenixApp>) -> impl In
         .when(client_decorated(window), |d| d.child(win_buttons(cx, close_window)))
 }
 
-fn close_window(a: &mut PhoenixApp, w: &mut gpui::Window, _: &mut Context<PhoenixApp>) {
-    a.persist_chat_position();
-    if a.prefs.local.minimize_to_tray && crate::tray::running() {
-        w.minimize_window();
-    } else {
+fn close_window(a: &mut PhoenixApp, w: &mut gpui::Window, cx: &mut Context<PhoenixApp>) {
+    if a.close_main_window(w, cx) {
         w.remove_window();
     }
 }

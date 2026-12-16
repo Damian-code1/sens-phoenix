@@ -3,7 +3,7 @@ fn toast_dir() -> std::path::PathBuf {
 }
 
 pub const APP_USER_MODEL_ID: &str = "RoxasYTB.DiscordPhoenix";
-pub const DISPLAY_NAME: &str = "Discord Phoenix";
+pub const DISPLAY_NAME: &str = "Sen's Phoenix Client";
 
 const ICON: &[u8] = include_bytes!("../../../../packaging/icons/discord-phoenix.ico");
 
@@ -38,10 +38,28 @@ fn set_process_app_id() {
     }
 }
 
+static CLICKS: std::sync::Mutex<Option<futures::channel::mpsc::UnboundedSender<super::Target>>> = std::sync::Mutex::new(None);
+
+pub fn clicks() -> futures::channel::mpsc::UnboundedReceiver<super::Target> {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    *CLICKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+    rx
+}
+
+fn clicked(target: super::Target) {
+    if let Some(tx) = CLICKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+        let _ = tx.unbounded_send(target);
+    }
+}
+
 pub fn show(t: &super::Toast) {
     use tauri_winrt_notification::{IconCrop, Toast};
     let avatar = t.icon.as_deref().and_then(avatar_file);
-    let mut toast = Toast::new(APP_USER_MODEL_ID).title(&t.title).text1(&t.body).sound(None);
+    let target = t.target;
+    let mut toast = Toast::new(APP_USER_MODEL_ID).title(&t.title).text1(&t.body).sound(None).on_activated(move |_| {
+        clicked(target);
+        Ok(())
+    });
     if let Some(path) = &avatar {
         toast = toast.icon(path, if t.round { IconCrop::Circular } else { IconCrop::Square }, "");
     }
@@ -149,15 +167,22 @@ mod tests {
     fn toasts_register_a_named_app_id_under_the_user_classes() {
         assert_eq!(registry_key(), "HKCU\\Software\\Classes\\AppUserModelId\\RoxasYTB.DiscordPhoenix");
         let v = registry_values("C:\\cache\\notification-icon.ico");
-        assert_eq!(v[0], ("DisplayName", "REG_EXPAND_SZ", "Discord Phoenix".to_owned()));
+        assert_eq!(v[0], ("DisplayName", "REG_EXPAND_SZ", DISPLAY_NAME.to_owned()));
         assert_eq!(v[1], ("IconUri", "REG_EXPAND_SZ", "C:\\cache\\notification-icon.ico".to_owned()));
         assert_eq!(&ICON[..4], &[0, 0, 1, 0]);
     }
 
     #[test]
+    fn clicking_a_toast_reaches_the_app() {
+        let mut rx = clicks();
+        clicked(super::super::Target::Update);
+        assert_eq!(futures::executor::block_on(futures::StreamExt::next(&mut rx)), Some(super::super::Target::Update));
+    }
+
+    #[test]
     fn start_shortcut_lives_in_the_user_start_menu() {
         let p = shortcut_path(std::path::Path::new(r"C:\Users\x\AppData\Roaming"));
-        assert_eq!(p, std::path::Path::new(r"C:\Users\x\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Discord Phoenix.lnk"));
+        assert_eq!(p, std::path::Path::new(r"C:\Users\x\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Sen's Phoenix Client.lnk"));
         assert_eq!(PKEY_APP_USER_MODEL_ID.pid, 5);
     }
 

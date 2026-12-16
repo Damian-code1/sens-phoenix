@@ -99,11 +99,11 @@ impl DesktopHost for PhoenixApp {
                 self.open_profile_modal(Id(user), cx);
             }
             Target::Dm(user) => self.open_dm_with(Id(user), cx),
+            Target::Update => crate::actions::open_modal(crate::ui::modals::Modal::Update, None),
         }
         cx.notify();
     }
 
-    #[cfg(target_os = "linux")]
     fn tray_state(&self) -> phoenix_desktop::tray::TrayState {
         use phoenix_desktop::tray::{TrayState, unread_icon};
         let connected = self.vc.voice_channel.is_some();
@@ -125,7 +125,6 @@ impl DesktopHost for PhoenixApp {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn tray_command(&mut self, cmd: phoenix_desktop::tray::Cmd, cx: &mut Context<Self>) {
         use phoenix_desktop::tray::Cmd;
         match cmd {

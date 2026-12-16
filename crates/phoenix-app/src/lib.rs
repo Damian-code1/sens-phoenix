@@ -71,21 +71,11 @@ pub mod streamer;
 pub mod theme;
 pub use phoenix_model::thread_recent;
 pub mod tts;
-#[cfg(target_os = "linux")]
 pub mod tray;
-#[cfg(not(target_os = "linux"))]
-pub mod tray {
-    pub fn running() -> bool {
-        false
-    }
-    pub fn spawn(_: &mut gpui::App) {}
-    pub fn set_target(_: &mut gpui::App, _: gpui::WeakEntity<crate::app::PhoenixApp>) {}
-}
 pub mod ui;
 pub mod updater;
 pub mod voice;
 
-use phoenix_chat_ui::history::HistoryHost as _;
 use std::sync::Arc;
 
 use gpui::{App, AppContext};
@@ -144,20 +134,24 @@ pub fn open_main_window(backend: Arc<dyn backend::Backend>, cx: &mut App) -> Opt
         let view = cx.new(|cx| app::PhoenixApp::new(backend, window, cx));
         perf::span("app_view_built", t0);
         tray::set_target(cx, view.downgrade());
+        tray::set_main_window(window, cx);
+        let leaving = view.downgrade();
+        cx.on_app_quit(move |cx| {
+            tray::remove();
+            if let Some(view) = leaving.upgrade() {
+                view.update(cx, |app, _| phoenix_desktop::escape::on_app_quit(app));
+            }
+            async {}
+        })
+        .detach();
         deeplink::set_target(view.downgrade(), cx);
         streamer::watch(view.downgrade(), cx);
         ui::device_suggest::watch(view.downgrade(), cx);
         tts::enable_output();
         let weak = view.downgrade();
-        window.on_window_should_close(cx, move |w, cx| {
-            if let Some(view) = weak.upgrade() {
-                view.update(cx, |app, _| app.persist_chat_position());
-            }
-            let hide = tray::running() && weak.upgrade().is_some_and(|v| v.read(cx).prefs.local.minimize_to_tray);
-            if hide {
-                w.minimize_window();
-            }
-            !hide
+        window.on_window_should_close(cx, move |w, cx| match weak.upgrade() {
+            Some(view) => view.update(cx, |app, cx| app.close_main_window(w, cx)),
+            None => true,
         });
         view.read(cx).focus.clone().focus(window, cx);
         cx.new(|cx| Root::new(view, window, cx))

@@ -12,7 +12,7 @@ Desktop platform glue. App state is reached only through the `DesktopHost` trait
 - `keymap.rs`: the shortcut actions, `bind_keys` for a key context, `bind_quit::<H>` wired to `DesktopHost::quit`, and the help, history, last server and main window state. The action handlers that act on app state stay in the app.
 - `keybinds.rs`: custom keybinds behind `KeybindHost`: recording, held keys, the Linux portal and Windows hotkey sync, global events and `stroke_string`. What each action does stays in the app.
 - `message_keys.rs`: focused message state, read aloud, message stepping, composer pass-through keys, server digits and `dispatch_global`.
-- `tray.rs`: StatusNotifierItem D-Bus item, menu, icons, and the state feed and command dispatch generic over `H: DesktopHost`.
+- `tray.rs`: tray state feed and command dispatch generic over `H: DesktopHost`. `tray/linux.rs` is the StatusNotifierItem D-Bus item, menu and icons; `tray/windows.rs` is the notification area icon, its native menu, and hiding and showing the main window.
 - `updater.rs`, `local_update.rs`: release check, install and changelog, with GPUI spawn helpers generic over the view type.
 - `streamer.rs`: streamer mode. Detects OBS, XSplit and the other streaming tools from `/proc`, toggles the mode, and draws the Twitch notice bar, generic over `H: StreamerHost` (local prefs read and write).
 - `deeplink/`, `autostart.rs`, `activation.rs`, `sound_assets.rs`: `discord://` links, login autostart, window activation, sound files from the local install.

@@ -221,6 +221,7 @@ pub fn exec_pending() {
     }
     #[cfg(not(unix))]
     if cmd.spawn().is_ok() {
+        crate::tray::remove();
         std::process::exit(0);
     }
 }

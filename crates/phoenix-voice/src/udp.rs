@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -10,6 +10,9 @@ use crate::{Error, Result};
 pub const DISCOVERY_LEN: usize = 74;
 
 pub const DSCP_EF_TOS: u32 = 0xB8;
+
+pub const DISCOVERY_WAITS: [Duration; 5] =
+    [Duration::from_millis(300), Duration::from_millis(500), Duration::from_millis(800), Duration::from_millis(1200), Duration::from_millis(2000)];
 
 static QOS: AtomicBool = AtomicBool::new(false);
 
@@ -67,6 +70,13 @@ pub fn parse_discovery_response(b: &[u8]) -> Result<(String, u16)> {
     Ok((ip.to_string(), u16::from_be_bytes([b[72], b[73]])))
 }
 
+pub async fn source_ip(peer: SocketAddr) -> Option<IpAddr> {
+    let bind: SocketAddr = if peer.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
+    let s = UdpSocket::bind(bind).await.ok()?;
+    s.connect(peer).await.ok()?;
+    s.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_unspecified())
+}
+
 pub struct MediaSocket {
     socket: UdpSocket,
     cipher: Option<TransportCipher>,
@@ -86,16 +96,32 @@ impl MediaSocket {
     pub async fn discover(&self, ssrc: u32) -> Result<(String, u16)> {
         let req = discovery_request(ssrc);
         let mut buf = [0u8; 128];
-        for _ in 0..3 {
-            self.socket.send(&req).await?;
-            if let Ok(r) = tokio::time::timeout(Duration::from_secs(1), self.socket.recv(&mut buf)).await {
-                let n = r?;
-                if let Ok(v) = parse_discovery_response(&buf[..n]) {
-                    return Ok(v);
+        for wait in DISCOVERY_WAITS {
+            if let Err(e) = self.socket.send(&req).await {
+                tracing::debug!(error = %e, "voice: ip discovery send failed");
+            }
+            let answer = async {
+                loop {
+                    match self.socket.recv(&mut buf).await {
+                        Ok(n) => {
+                            if let Ok(v) = parse_discovery_response(&buf[..n]) {
+                                return v;
+                            }
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    }
                 }
+            };
+            if let Ok(v) = tokio::time::timeout(wait, answer).await {
+                return Ok(v);
             }
         }
         Err(Error::Timeout("ip discovery"))
+    }
+
+    pub async fn route_changed(&self) -> bool {
+        let (Ok(peer), Ok(local)) = (self.socket.peer_addr(), self.socket.local_addr()) else { return false };
+        peer.is_ipv4() && source_ip(peer).await.is_some_and(|ip| ip != local.ip())
     }
 
     pub fn set_cipher(&mut self, c: TransportCipher) {
@@ -170,6 +196,38 @@ mod tests {
         let s = MediaSocket::connect(addr).await.unwrap();
         let (ip, _port) = s.discover(7).await.unwrap();
         assert_eq!(ip, "127.0.0.1");
+    }
+
+    #[tokio::test]
+    async fn discovery_survives_a_lost_request_and_stray_packets() {
+        let srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = srv.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut b = [0u8; 128];
+            let _ = srv.recv_from(&mut b).await;
+            let (_, from) = srv.recv_from(&mut b).await.unwrap();
+            let _ = srv.send_to(&[0x80, 0x78, 1, 2], from).await;
+            let r = discovery_response(7, &from.ip().to_string(), from.port()).unwrap();
+            let _ = srv.send_to(&r, from).await;
+        });
+        let s = MediaSocket::connect(addr).await.unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(s.discover(7).await.unwrap().0, "127.0.0.1");
+        assert!(t.elapsed() < Duration::from_millis(900), "one lost packet cost {:?}", t.elapsed());
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_port_is_a_timeout_and_not_a_socket_error() {
+        let gone = UdpSocket::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let s = MediaSocket::connect(gone).await.unwrap();
+        assert!(matches!(s.discover(7).await, Err(Error::Timeout("ip discovery"))));
+    }
+
+    #[tokio::test]
+    async fn a_stable_network_is_not_a_route_change() {
+        let s = MediaSocket::connect("127.0.0.1:9".parse().unwrap()).await.unwrap();
+        assert!(!s.route_changed().await);
+        assert_eq!(source_ip("127.0.0.1:9".parse().unwrap()).await, Some(IpAddr::from([127, 0, 0, 1])));
     }
 
     #[tokio::test]
