@@ -64,9 +64,7 @@ fn focus(token: Option<String>, cx: &mut App) {
 
 #[cfg(not(target_os = "linux"))]
 fn focus(_token: Option<String>, cx: &mut App) {
-    for w in cx.windows() {
-        let _ = w.update(cx, |_, window, _| window.activate_window());
-    }
+    crate::tray::activate(cx);
 }
 
 impl DeepLinkHost for PhoenixApp {

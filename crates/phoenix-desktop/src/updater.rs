@@ -13,8 +13,20 @@ use parking_lot::RwLock;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub const RELEASES_API_URL: &str = "https://api.github.com/repos/RoxasYTB/project-phoenix/releases";
-pub const RELEASES_PAGE_URL: &str = "https://github.com/RoxasYTB/project-phoenix/releases";
+pub const RELEASES_API_URL: &str = "https://api.github.com/repos/Damian-code1/sens-phoenix/releases";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/Damian-code1/sens-phoenix/releases";
+
+const SETUP_SUFFIX: &str = "setup.exe";
+pub const WATCH_EVERY: Duration = Duration::from_secs(30 * 60);
+const WATCH_START: Duration = Duration::from_secs(3);
+
+pub fn is_setup(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().ends_with(SETUP_SUFFIX))
+}
+
+pub fn setup_args(pid: u32, url: Option<&str>) -> Vec<String> {
+    ["--update".to_owned(), pid.to_string()].into_iter().chain(url.map(str::to_owned)).collect()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreId {
@@ -188,7 +200,7 @@ pub fn select_asset(assets: &[ReleaseAsset], platform: Platform) -> Option<Relea
         None
     };
     match platform {
-        Platform::WindowsX64 => find_any(&["windows-x86_64.exe", ".exe", "windows-x86_64.zip", ".zip"]),
+        Platform::WindowsX64 => find_any(&[SETUP_SUFFIX, "windows-x86_64.exe", ".exe", "windows-x86_64.zip", ".zip"]),
         Platform::LinuxAppImage => find_any(&["x86_64.appimage", ".appimage", "linux-x86_64.tar.gz"]),
         Platform::LinuxDeb => find_any(&["amd64.deb", ".deb", "linux-x86_64.tar.gz"]),
         Platform::LinuxTarGz => find_any(&["linux-x86_64.tar.gz", ".tar.gz", "x86_64.appimage", ".appimage"]),
@@ -402,31 +414,77 @@ pub fn check_now(include_beta: bool, on_change: Arc<dyn Fn() + Send + Sync>) {
     }
     set_status(UpdateStatus::Checking, &*on_change);
     std::thread::spawn(move || {
-        let res = phoenix_base::net::block_on(async move {
-            let client = http_client()?;
-            let resp = client
-                .get(RELEASES_API_URL)
-                .header("Accept", "application/vnd.github+json")
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            if !resp.status().is_success() {
-                return Err(format!("HTTP {}", resp.status().as_u16()));
-            }
-            resp.text().await.map_err(|e| e.to_string())
-        });
-        match res {
-            Ok(body) => {
-                let current = SemVer::current();
-                let platform = Platform::current();
-                match parse_releases_json(&body, &current, include_beta, platform) {
-                    Some(info) => set_status(UpdateStatus::Available(info), &*on_change),
-                    None => set_status(UpdateStatus::UpToDate, &*on_change),
+        match phoenix_base::net::block_on(fetch_releases()) {
+            Ok(body) => match parse_releases_json(&body, &SemVer::current(), include_beta, Platform::current()) {
+                Some(info) => {
+                    first_sight(&info.tag);
+                    set_status(UpdateStatus::Available(info), &*on_change);
                 }
-            }
+                None => set_status(UpdateStatus::UpToDate, &*on_change),
+            },
             Err(e) => set_status(UpdateStatus::Error(e), &*on_change),
         }
     });
+}
+
+async fn fetch_releases() -> Result<String, String> {
+    let resp = http_client()?.get(RELEASES_API_URL).header("Accept", "application/vnd.github+json").send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    resp.text().await.map_err(|e| e.to_string())
+}
+
+static SEEN: RwLock<Option<String>> = RwLock::new(None);
+
+fn first_sight(tag: &str) -> bool {
+    SEEN.write().replace(tag.to_owned()).as_deref() != Some(tag)
+}
+
+pub fn announceable(json: &str, current: &SemVer, include_beta: bool, platform: Platform) -> Option<ReleaseInfo> {
+    parse_releases_json(json, current, include_beta, platform).filter(|r| r.asset.is_some() && r.sha256sums_url.is_some())
+}
+
+fn look(include_beta: bool) -> Option<ReleaseInfo> {
+    match phoenix_base::net::block_on(fetch_releases()) {
+        Ok(body) => announceable(&body, &SemVer::current(), include_beta, Platform::current()),
+        Err(e) => {
+            tracing::debug!("background update check failed: {e}");
+            None
+        }
+    }
+}
+
+pub fn spawn_watch<T: 'static>(include_beta: fn(&T) -> bool, found: fn(&mut T, ReleaseInfo, bool, &mut gpui::Context<T>), cx: &mut gpui::Context<T>) {
+    if check_disabled(std::env::var_os("PHX_NO_UPDATE_CHECK")) {
+        return;
+    }
+    cx.spawn(async move |this, cx| {
+        let mut starting = true;
+        loop {
+            cx.background_executor().timer(if starting { WATCH_START } else { WATCH_EVERY }).await;
+            let Ok(beta) = this.read_with(cx, |a, _| include_beta(a)) else { return };
+            let (tx, rx) = futures::channel::oneshot::channel();
+            std::thread::spawn(move || tx.send(look(beta)));
+            if let Ok(Some(release)) = rx.await
+                && matches!(status(), UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Available(_) | UpdateStatus::Error(_))
+            {
+                set_status(UpdateStatus::Available(release.clone()), &|| {});
+                let fresh = first_sight(&release.tag);
+                let shown = this.update(cx, |a, cx| {
+                    if fresh {
+                        found(a, release, starting, cx);
+                    }
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
+            starting = false;
+        }
+    })
+    .detach();
 }
 
 fn updates_dir() -> Result<PathBuf, String> {
@@ -483,6 +541,9 @@ pub fn download_and_install(release: ReleaseInfo, on_change: Arc<dyn Fn() + Send
         let rel = release.clone();
         let res: Result<PathBuf, String> = phoenix_base::net::block_on(async move {
             let dir = updates_dir()?;
+            for old in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let _ = std::fs::remove_file(old.path());
+            }
             let part_path = dir.join(format!("{}.part", asset.name));
             let final_path = dir.join(&asset.name);
             let client = reqwest::Client::builder()
@@ -539,6 +600,8 @@ pub fn download_and_install(release: ReleaseInfo, on_change: Arc<dyn Fn() + Send
             Ok(path) => {
                 if let Some(replaced) = try_atomic_replace_appimage(&path) {
                     set_status(UpdateStatus::ReadyToRestart { release, path: replaced }, &*on_change);
+                } else if cfg!(windows) && is_setup(&path) {
+                    set_status(UpdateStatus::ReadyToRestart { release, path }, &*on_change);
                 } else {
                     open_path_in_os(&path);
                     set_status(UpdateStatus::Installed { release, path }, &*on_change);
@@ -639,14 +702,7 @@ pub fn spawn_changelog<T: 'static>(cx: &mut gpui::Context<T>) {
     *CHANGELOG.write() = Some(Changelog::Loading);
     let (tx, rx) = futures::channel::oneshot::channel::<Changelog>();
     std::thread::spawn(move || {
-        let res = phoenix_base::net::block_on(async {
-            let resp = http_client()?.get(RELEASES_API_URL).header("Accept", "application/vnd.github+json").send().await.map_err(|e| e.to_string())?;
-            if !resp.status().is_success() {
-                return Err(format!("HTTP {}", resp.status().as_u16()));
-            }
-            resp.text().await.map_err(|e| e.to_string())
-        });
-        let _ = tx.send(match res {
+        let _ = tx.send(match phoenix_base::net::block_on(fetch_releases()) {
             Ok(body) => Changelog::Loaded(parse_changelog(&body)),
             Err(_) => Changelog::Failed,
         });
@@ -758,6 +814,32 @@ mod tests {
         assert_eq!(select_asset(&assets, Platform::LinuxTarGz).unwrap().download_url, "u/tar.gz");
         assert_eq!(select_asset(&assets, Platform::MacOsUniversal).unwrap().download_url, "u/dmg");
         assert_eq!(find_sha256sums(&assets).as_deref(), Some("u/sums"));
+    }
+
+    #[test]
+    fn windows_prefers_the_setup_and_restarts_into_it() {
+        let asset = |n: &str| ReleaseAsset { name: n.into(), download_url: format!("u/{n}"), size: 1 };
+        let assets = [asset("discord-phoenix-1.1.0-windows-x86_64.exe"), asset("Sens-Phoenix-Client-Setup.exe")];
+        assert_eq!(select_asset(&assets, Platform::WindowsX64).unwrap().name, "Sens-Phoenix-Client-Setup.exe");
+        assert!(is_setup(Path::new("updates").join(&assets[1].name).as_path()));
+        assert!(!is_setup(Path::new("discord-phoenix.exe")));
+        assert_eq!(setup_args(42, Some("discord://-/channels/@me/5")), ["--update", "42", "discord://-/channels/@me/5"]);
+        assert_eq!(setup_args(42, None), ["--update", "42"]);
+    }
+
+    #[test]
+    fn a_release_is_announced_once_and_only_when_it_can_be_installed() {
+        let release = |assets: &str| format!(r#"[{{"tag_name":"v1.1.0","draft":false,"prerelease":false,"body":"","html_url":"u","assets":[{assets}]}}]"#);
+        let setup = r#"{"name":"Sens-Phoenix-Client-Setup.exe","browser_download_url":"u/s","size":1}"#;
+        let sums = r#"{"name":"SHA256SUMS.txt","browser_download_url":"u/sums","size":1}"#;
+        let v = |s: &str| SemVer::parse(s).unwrap();
+        let see = |assets: &str, current: &str| announceable(&release(assets), &v(current), false, Platform::WindowsX64);
+        assert!(see(&format!("{setup},{sums}"), "1.0.0").is_some());
+        assert!(see(&format!("{setup},{sums}"), "1.1.0").is_none());
+        assert!(see(setup, "1.0.0").is_none());
+        assert!(see(sums, "1.0.0").is_none());
+        assert!(first_sight("v9.9.9-test"));
+        assert!(!first_sight("v9.9.9-test"));
     }
 
     #[test]

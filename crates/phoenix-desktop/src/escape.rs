@@ -163,6 +163,7 @@ pub trait QuitHost: phoenix_backend::state::Slices + Sized + 'static {
     fn persist_chat_position(&mut self);
     fn leave_voice(&mut self) -> Option<BoxFuture<()>>;
     fn shutdown_backend(&self);
+    fn disconnect(&self) -> BoxFuture<()>;
 }
 
 pub fn restart_for_update<H: QuitHost>(app: &mut H, exe: std::path::PathBuf, window: &mut Window, cx: &mut Context<H>) {
@@ -171,12 +172,46 @@ pub fn restart_for_update<H: QuitHost>(app: &mut H, exe: std::path::PathBuf, win
     let url = crate::local_update::route_url(guild, channel);
     let args: Vec<String> = std::env::args().collect();
     let bounds = crate::local_update::encode_bounds(&window.window_bounds());
+    let args = if crate::updater::is_setup(&exe) {
+        crate::updater::setup_args(std::process::id(), url.as_deref())
+    } else {
+        crate::local_update::restart_args(&args, url.as_deref())
+    };
     crate::local_update::schedule(crate::local_update::Restart {
         exe,
-        args: crate::local_update::restart_args(&args, url.as_deref()),
+        args,
         bounds: Some(bounds),
     });
     quit(app, cx);
+}
+
+const GOODBYE_LIMIT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+fn say_goodbye<H: QuitHost>(app: &mut H, disconnect: bool) -> futures::channel::oneshot::Receiver<()> {
+    let leave = app.leave_voice();
+    let disconnect = disconnect.then(|| app.disconnect());
+    let (tx, rx) = futures::channel::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        for fut in [leave, disconnect].into_iter().flatten() {
+            let _ = futures::executor::block_on(fut);
+        }
+        let _ = tx.send(());
+    });
+    rx
+}
+
+pub fn on_app_quit<H: QuitHost>(app: &mut H) {
+    if QUITTING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    app.persist_chat_position();
+    let rx = say_goodbye(app, true);
+    let (tx, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = futures::executor::block_on(rx);
+        let _ = tx.send(());
+    });
+    let _ = done.recv_timeout(GOODBYE_LIMIT);
 }
 
 pub fn quit<H: QuitHost>(app: &mut H, cx: &mut Context<H>) {
@@ -184,25 +219,13 @@ pub fn quit<H: QuitHost>(app: &mut H, cx: &mut Context<H>) {
         return;
     }
     app.persist_chat_position();
-    let leave = app.leave_voice();
-    let (tx, rx) = futures::channel::oneshot::channel::<()>();
-    match leave {
-        Some(fut) => {
-            std::thread::spawn(move || {
-                let _ = futures::executor::block_on(fut);
-                let _ = tx.send(());
-            });
-        }
-        None => {
-            let _ = tx.send(());
-        }
-    }
     let restarting = crate::local_update::pending();
+    let rx = say_goodbye(app, !restarting);
     if restarting {
         app.shutdown_backend();
     }
     cx.spawn(async move |_, cx| {
-        let timer = cx.background_executor().timer(std::time::Duration::from_millis(1500));
+        let timer = cx.background_executor().timer(GOODBYE_LIMIT);
         futures::future::select(rx, Box::pin(timer)).await;
         if restarting {
             cx.background_executor().timer(std::time::Duration::from_millis(150)).await;

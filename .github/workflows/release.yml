@@ -27,7 +27,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   BIN: discord-phoenix
-  APP_NAME: Discord Phoenix
+  APP_NAME: Sen's Phoenix Client
 
 jobs:
   prepare:
@@ -65,6 +65,11 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          CARGO_VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          if [ "$VERSION" != "$CARGO_VERSION" ]; then
+            echo "::error::the tag is $VERSION but Cargo.toml says $CARGO_VERSION, so clients would offer the same update forever"
+            exit 1
+          fi
           echo "Resolved release: tag=$TAG version=$VERSION prerelease=$PRERELEASE"
 
   linux:
@@ -103,18 +108,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
       - name: Build release binary
         run: cargo build --release --locked -p phoenix-app --bin "${{ env.BIN }}" --target x86_64-pc-windows-msvc
-      - name: Package .zip and standalone .exe
+      - name: Build the installer
+        run: cargo build --release --locked -p phoenix-installer --target x86_64-pc-windows-msvc
+      - name: Package the installer
         shell: pwsh
         run: |
-          $v = "${{ needs.prepare.outputs.version }}"
-          $bin = "target/x86_64-pc-windows-msvc/release/$env:BIN.exe"
-          New-Item -ItemType Directory -Force dist | Out-Null
-          $stage = "discord-phoenix-$v-windows-x86_64"
-          New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item $bin "$stage/discord-phoenix.exe"
-          Copy-Item LICENSE-MIT, LICENSE-APACHE, README.md $stage/
-          Compress-Archive -Path $stage -DestinationPath "dist/$stage.zip"
-          Copy-Item $bin "dist/discord-phoenix-$v-windows-x86_64.exe"
+          $release = "target/x86_64-pc-windows-msvc/release"
+          ./scripts/windows/build-installer.ps1 -SkipBuild -Client "$release/$env:BIN.exe" -Installer "$release/phoenix-installer.exe"
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: dist-windows
@@ -165,6 +165,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [prepare, linux, windows, macos]
+    if: ${{ !cancelled() && needs.windows.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -183,7 +184,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
-          name: Discord Phoenix ${{ needs.prepare.outputs.tag }}
+          name: Sen's Phoenix Client ${{ needs.prepare.outputs.tag }}
           files: dist/*
           generate_release_notes: true
           draft: false
@@ -191,8 +192,8 @@ jobs:
           body: |
             Unofficial third-party client, not affiliated with or endorsed by Discord Inc.
 
-            - **Windows (x86_64)**: extract `discord-phoenix-${{ needs.prepare.outputs.version }}-windows-x86_64.zip` or run the standalone `.exe`.
-            - **Linux (x86_64)**: use the `.AppImage`, `.deb` package, or `.tar.gz` archive.
-            - **macOS (Universal — Apple Silicon & Intel)**: open the `.dmg` (or `.app.zip`). Builds are unsigned: right-click → Open, or run `xattr -dr com.apple.quarantine "Discord Phoenix.app"`.
+            - **Windows**: descarga y abre `Sens-Phoenix-Client-Setup.exe`. Si ya lo tienes instalado, el propio cliente te avisa y se actualiza. / Download and open `Sens-Phoenix-Client-Setup.exe`; installed clients update themselves.
+            - **Linux (x86_64)**: `.AppImage`, `.deb` or `.tar.gz`, when available.
+            - **macOS (Universal)**: `.dmg` or `.app.zip`, when available. Builds are unsigned: right-click → Open.
 
             Verify downloads with `sha256sum -c SHA256SUMS.txt`.

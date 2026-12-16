@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::net::ToSocketAddrs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -20,6 +19,11 @@ use crate::video_rx::{self, EncodedFrame, Request, VideoReceiver};
 use crate::{Error, Result};
 
 const SPEAKING_TIMEOUT: Duration = Duration::from_millis(300);
+pub const SESSION_INVALID: u16 = 4006;
+pub const MAX_SOCKET_ERRORS: u32 = 250;
+const SOCKET_ERROR_PAUSE: Duration = Duration::from_millis(10);
+const ROUTE_CHECK_TICKS: u32 = 20;
+const ROUTE_CHANGE_CHECKS: u32 = 2;
 pub const CONNECT_TIMEOUT: Duration = gateway::HELLO_TIMEOUT;
 
 pub fn connect_timed_out(connected: bool, started: Instant, now: Instant) -> bool {
@@ -51,7 +55,7 @@ pub enum VoiceEvent {
     PrivacyCode(Option<String>),
     Stats(ConnStats),
     Reconnecting,
-    Disconnected { reason: String, retry: bool },
+    Disconnected { reason: String, retry: bool, stale: bool },
     VideoState { user_id: u64, active: bool },
     VideoQuality { user_id: u64, quality: video_rx::DeclaredQuality },
     Clients { user_ids: Vec<u64>, connected: bool },
@@ -165,11 +169,11 @@ pub fn connect(
     let (tx, rx) = mpsc::unbounded_channel();
     let (etx, erx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let (reason, retry) = match run(cfg, rx, audio_out, audio_in, &etx).await {
-            Ok(()) => ("disconnected".to_string(), false),
-            Err(e) => (e.to_string(), retryable(&e)),
+        let (reason, retry, stale) = match run(cfg, rx, audio_out, audio_in, &etx).await {
+            Ok(()) => ("disconnected".to_string(), false, false),
+            Err(e) => (e.to_string(), retryable(&e), stale_session(&e)),
         };
-        let _ = etx.send(VoiceEvent::Disconnected { reason, retry });
+        let _ = etx.send(VoiceEvent::Disconnected { reason, retry, stale });
     });
     (VoiceConnection { tx }, erx)
 }
@@ -210,6 +214,10 @@ async fn send_sender_reports(m: &mut Media) {
             tracing::debug!(error = %e, "voice: sender report failed");
         }
     }
+}
+
+pub fn stale_session(e: &Error) -> bool {
+    matches!(e, Error::Closed { code: Some(SESSION_INVALID), .. })
 }
 
 pub fn retryable(e: &Error) -> bool {
@@ -652,6 +660,8 @@ async fn run(
     let mut was_e2ee = false;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut recv_buf_errors = 0u32;
+    let mut socket_errors = 0u32;
+    let mut route_changes = 0u32;
     let mut audio_open = true;
     let mut stats = ConnStats::default();
     let mut last_seq: HashMap<u32, u16> = HashMap::new();
@@ -674,8 +684,8 @@ async fn run(
                 match ev {
                     GatewayEvent::Message(m) => match m {
                         ServerMessage::Ready(r) => {
-                            let addr = (r.ip.as_str(), r.port)
-                                .to_socket_addrs()?
+                            let addr = tokio::net::lookup_host((r.ip.as_str(), r.port))
+                                .await?
                                 .next()
                                 .ok_or(Error::Protocol("voice server address".into()))?;
                             let socket = MediaSocket::connect(addr).await?;
@@ -801,6 +811,9 @@ async fn run(
                     None => std::future::pending().await,
                 }
             } => {
+                if !matches!(pkt, Err(Error::Io(_))) {
+                    socket_errors = 0;
+                }
                 let pkt = match pkt {
                     Ok(Incoming::Rtp(p)) => p,
                     Ok(Incoming::Rtcp(r)) => {
@@ -839,14 +852,17 @@ async fn run(
                         }
                         continue;
                     }
-                    Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                        recv_buf_errors += 1;
-                        if recv_buf_errors.is_power_of_two() {
-                            tracing::debug!(error = %e, "voice: udp port unreachable, still listening");
+                    Err(Error::Io(e)) => {
+                        socket_errors += 1;
+                        if socket_errors >= MAX_SOCKET_ERRORS {
+                            return Err(Error::Io(e));
                         }
+                        if socket_errors.is_power_of_two() {
+                            tracing::debug!(error = %e, "voice: udp receive failed, still listening");
+                        }
+                        tokio::time::sleep(SOCKET_ERROR_PAUSE).await;
                         continue;
                     }
-                    Err(Error::Io(e)) => return Err(Error::Io(e)),
                     Err(e) => {
                         recv_buf_errors += 1;
                         if recv_buf_errors.is_power_of_two() {
@@ -946,6 +962,15 @@ async fn run(
                     }
                 }
                 ticks += 1;
+                if connected
+                    && ticks.is_multiple_of(ROUTE_CHECK_TICKS)
+                    && let Some(m) = media.as_ref()
+                {
+                    route_changes = if m.socket.route_changed().await { route_changes + 1 } else { 0 };
+                    if route_changes >= ROUTE_CHANGE_CHECKS {
+                        return Err(Error::Timeout("the network route changed"));
+                    }
+                }
                 if connected
                     && ticks.is_multiple_of(SENDER_REPORT_TICKS)
                     && let Some(m) = media.as_mut()

@@ -86,14 +86,7 @@ pub(super) fn wire(
     .detach();
 
     if !crate::paths::is_sandboxed() {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(3)).await;
-            let _ = this.update(cx, |this, cx| {
-                let include_beta = this.prefs.local.beta_channel;
-                crate::updater::spawn_check(include_beta, cx);
-            });
-        })
-        .detach();
+        crate::updater::spawn_watch(|a: &PhoenixApp| a.prefs.local.beta_channel, PhoenixApp::announce_update, cx);
         crate::local_update::spawn(cx);
     }
 
